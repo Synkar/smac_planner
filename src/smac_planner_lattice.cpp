@@ -17,23 +17,22 @@
 #include <vector>
 #include <algorithm>
 #include <limits>
+#include <boost/scope_exit.hpp>
 
 #include "Eigen/Core"
 #include "smac_planner/smac_planner_lattice.hpp"
-
+#include "smac_planner/node_lattice.hpp"
 // #define BENCHMARK_TESTING
 
 namespace smac_planner
 {
 
-using namespace std::chrono;  // NOLINT
-using rcl_interfaces::ParameterType;
-
 SmacPlannerLattice::SmacPlannerLattice()
 : _a_star(nullptr),
-  _collision_checker(nullptr, 1, nullptr),
-  _smoother(nullptr),
-  _costmap(nullptr)
+  _collision_checker(nullptr),
+  _costmap(nullptr),
+  _costmap_ros(nullptr),
+  _costmap_downsampler(nullptr)
 {
 }
 
@@ -48,93 +47,52 @@ void SmacPlannerLattice::initialize(
   costmap_2d::Costmap2DROS* costmap_ros)
 {
   _costmap = costmap_ros->getCostmap();
-  _costmap_ros = costmap_ros;
+  _costmap_ros = std::shared_ptr<costmap_2d::Costmap2DROS>(costmap_ros);
   _name = name;
   _global_frame = costmap_ros->getGlobalFrameID();
-  _raw_plan_publisher = node->create_publisher<nav_msgs::Path>("unsmoothed_plan", 1);
+  
 
   ROS_INFO("Configuring %s of type SmacPlannerLattice", name.c_str());
 
   // General planner params
   double analytic_expansion_max_length_m;
-  bool smooth_path;
+  
 
-  nav2_util::declare_parameter_if_not_declared(
-    node, name + ".tolerance", ros::ParameterValue(0.25));
-  _tolerance = static_cast<float>(node->get_parameter(name + ".tolerance").as_double());
-  nav2_util::declare_parameter_if_not_declared(
-    node, name + ".allow_unknown", ros::ParameterValue(true));
-  node->get_parameter(name + ".allow_unknown", _allow_unknown);
-  nav2_util::declare_parameter_if_not_declared(
-    node, name + ".max_iterations", ros::ParameterValue(1000000));
-  node->get_parameter(name + ".max_iterations", _max_iterations);
-  nav2_util::declare_parameter_if_not_declared(
-    node, name + ".max_on_approach_iterations", ros::ParameterValue(1000));
-  node->get_parameter(name + ".max_on_approach_iterations", _max_on_approach_iterations);
-  nav2_util::declare_parameter_if_not_declared(
-    node, name + ".terminal_checking_interval", ros::ParameterValue(5000));
-  node->get_parameter(name + ".terminal_checking_interval", _terminal_checking_interval);
-  nav2_util::declare_parameter_if_not_declared(
-    node, name + ".smooth_path", ros::ParameterValue(true));
-  node->get_parameter(name + ".smooth_path", smooth_path);
+  ros::NodeHandle nh;
+  ros::NodeHandle pnh("~/" + name);
+  ROS_INFO("Configuring %s of type SmacPlannerLattice", _name.c_str());
 
-  // Default to a well rounded model: 16 bin, 0.4m turning radius, ackermann model
-  nav2_util::declare_parameter_if_not_declared(
-    node, name + ".lattice_filepath", ros::ParameterValue(
-      ros::package::getPath("smac_planner") +
-      "/sample_primitives/5cm_resolution/0.5m_turning_radius/ackermann/output.json"));
-  node->get_parameter(name + ".lattice_filepath", _search_info.lattice_filepath);
-  nav2_util::declare_parameter_if_not_declared(
-    node, name + ".cache_obstacle_heuristic", ros::ParameterValue(false));
-  node->get_parameter(name + ".cache_obstacle_heuristic", _search_info.cache_obstacle_heuristic);
-  nav2_util::declare_parameter_if_not_declared(
-    node, name + ".reverse_penalty", ros::ParameterValue(2.0));
-  node->get_parameter(name + ".reverse_penalty", _search_info.reverse_penalty);
-  nav2_util::declare_parameter_if_not_declared(
-    node, name + ".change_penalty", ros::ParameterValue(0.05));
-  node->get_parameter(name + ".change_penalty", _search_info.change_penalty);
-  nav2_util::declare_parameter_if_not_declared(
-    node, name + ".non_straight_penalty", ros::ParameterValue(1.05));
-  node->get_parameter(name + ".non_straight_penalty", _search_info.non_straight_penalty);
-  nav2_util::declare_parameter_if_not_declared(
-    node, name + ".cost_penalty", ros::ParameterValue(2.0));
-  node->get_parameter(name + ".cost_penalty", _search_info.cost_penalty);
-  nav2_util::declare_parameter_if_not_declared(
-    node, name + ".retrospective_penalty", ros::ParameterValue(0.015));
-  node->get_parameter(name + ".retrospective_penalty", _search_info.retrospective_penalty);
-  nav2_util::declare_parameter_if_not_declared(
-    node, name + ".rotation_penalty", ros::ParameterValue(5.0));
-  node->get_parameter(name + ".rotation_penalty", _search_info.rotation_penalty);
-  nav2_util::declare_parameter_if_not_declared(
-    node, name + ".analytic_expansion_ratio", ros::ParameterValue(3.5));
-  node->get_parameter(name + ".analytic_expansion_ratio", _search_info.analytic_expansion_ratio);
-  nav2_util::declare_parameter_if_not_declared(
-    node, name + ".analytic_expansion_max_cost", ros::ParameterValue(200.0));
-  node->get_parameter(
-    name + ".analytic_expansion_max_cost", _search_info.analytic_expansion_max_cost);
-  nav2_util::declare_parameter_if_not_declared(
-    node, name + ".analytic_expansion_max_cost_override", ros::ParameterValue(false));
-  node->get_parameter(
-    name + ".analytic_expansion_max_cost_override",
-    _search_info.analytic_expansion_max_cost_override);
-  nav2_util::declare_parameter_if_not_declared(
-    node, name + ".analytic_expansion_max_length", ros::ParameterValue(3.0));
-  node->get_parameter(name + ".analytic_expansion_max_length", analytic_expansion_max_length_m);
-  _search_info.analytic_expansion_max_length =
-    analytic_expansion_max_length_m / _costmap->getResolution();
+  std::string default_lattice = ros::package::getPath("smac_planner") +"/lattice_primitives/output.json";
+  // ---------- Params (ROS1) ----------
+  pnh.param("tolerance", _tolerance, 0.25f);
+  pnh.param("allow_unknown", _allow_unknown, true);
+  pnh.param("max_iterations", _max_iterations, 1000000);
+  pnh.param("max_on_approach_iterations", _max_on_approach_iterations, 1000);
+  pnh.param("terminal_checking_interval", _terminal_checking_interval, 5000);
+  pnh.param("smooth_path", _smooth_path, true);
+  pnh.param("lattice_filepath", _search_info.lattice_filepath, default_lattice);
+  ROS_INFO(">>>>>>>>>>>State lattice file: %s.", _search_info.lattice_filepath.c_str());
 
-  nav2_util::declare_parameter_if_not_declared(
-    node, name + ".max_planning_time", ros::ParameterValue(5.0));
-  node->get_parameter(name + ".max_planning_time", _max_planning_time);
-  nav2_util::declare_parameter_if_not_declared(
-    node, name + ".lookup_table_size", ros::ParameterValue(20.0));
-  node->get_parameter(name + ".lookup_table_size", _lookup_table_size);
-  nav2_util::declare_parameter_if_not_declared(
-    node, name + ".allow_reverse_expansion", ros::ParameterValue(false));
-  node->get_parameter(name + ".allow_reverse_expansion", _search_info.allow_reverse_expansion);
-  nav2_util::declare_parameter_if_not_declared(
-    node, name + ".debug_visualizations", ros::ParameterValue(false));
-  node->get_parameter(name + ".debug_visualizations", _debug_visualizations);
+  pnh.param("cache_obstacle_heuristic", _search_info.cache_obstacle_heuristic, false);
+  pnh.param("reverse_penalty", _search_info.reverse_penalty, 2.0f);
+  pnh.param("change_penalty", _search_info.change_penalty, 0.05f);
+  pnh.param("non_straight_penalty", _search_info.non_straight_penalty, 1.05f);
+  pnh.param("cost_penalty", _search_info.cost_penalty, 2.0f);
+  pnh.param("retrospective_penalty", _search_info.retrospective_penalty, 0.015f);
+  pnh.param("rotation_penalty", _search_info.rotation_penalty, 5.0f);
+  pnh.param("analytic_expansion_ratio", _search_info.analytic_expansion_ratio, 3.5f);
+  pnh.param("analytic_expansion_max_cost", _search_info.analytic_expansion_max_cost, 200.0f);
+  pnh.param("analytic_expansion_max_cost_override", _search_info.analytic_expansion_max_cost_override, false);
+  pnh.param("analytic_expansion_max_length", analytic_expansion_max_length_m, 3.0);
+  pnh.param("max_planning_time", _max_planning_time, 5.0);
+  pnh.param("lookup_table_size", _lookup_table_size, 20.0);
+  pnh.param("allow_reverse_expansion", _search_info.allow_reverse_expansion, false);
+  pnh.param("debug_visualizations", _debug_visualizations, false);
+  pnh.param("collision_angle_bins", _collision_angle_bins, 72);
+
+  _search_info.analytic_expansion_max_length = analytic_expansion_max_length_m / _costmap->getResolution();
+  // ---------- Publishers ----------
+  _raw_plan_publisher = nh.advertise<nav_msgs::Path>("unsmoothed_plan", 1);
 
   _metadata = LatticeMotionTable::getLatticeMetadata(_search_info.lattice_filepath);
   _search_info.minimum_turning_radius =
@@ -175,11 +133,8 @@ void SmacPlannerLattice::initialize(
   // increments causing "wobbly" checks that could cause larger robots to virtually show collisions
   // in valid configurations. This approximation helps to bound orientation error for all checks
   // in exchange for slight inaccuracies in the collision headings in terminal search states.
-  _collision_checker = GridCollisionChecker(_costmap_ros, 72u, node);
-  _collision_checker.setFootprint(
-    costmap_ros->getRobotFootprint(),
-    costmap_ros->getUseRadius(),
-    Utils::findCircumscribedCost(costmap_ros));
+  //_collision_checker = GridCollisionChecker(_costmap_ros, 72u, node);
+  _collision_checker = std::make_unique<GridCollisionChecker>(_costmap_ros, _collision_angle_bins);
 
   // Initialize A* template
   _a_star = std::make_unique<AStarAlgorithm<NodeLattice>>(_motion_model, _search_info);
@@ -193,16 +148,19 @@ void SmacPlannerLattice::initialize(
     _metadata.number_of_headings);
 
   // Initialize path smoother
-  if (smooth_path) {
-    SmootherParams params;
-    params.get(node, name);
-    _smoother = std::make_unique<Smoother>(params);
-    _smoother->initialize(_metadata.min_turning_radius);
+  if (_smooth_path) {
+    _smoother.initialize(pnh);
+    _smoother.setMinTurningRadius(_metadata.min_turning_radius);
+
+    //SmootherParams params;
+    //params.get(nh, name);
+    //_smoother = std::make_unique<Smoother>(params);
+    //_smoother->initialize(_metadata.min_turning_radius);
   }
 
   if (_debug_visualizations) {
-    _expansions_publisher = node->create_publisher<geometry_msgs::PoseArray>("expansions", 1);
-    _planned_footprints_publisher = node->create_publisher<visualization_msgs::MarkerArray>(
+    _expansions_publisher = nh.advertise<geometry_msgs::PoseArray>("expansions", 1);
+    _planned_footprints_publisher = nh.advertise<visualization_msgs::MarkerArray>(
       "planned_footprints", 1);
   }
 
@@ -212,67 +170,81 @@ void SmacPlannerLattice::initialize(
     _name.c_str(), _max_iterations, _max_on_approach_iterations,
     _allow_unknown ? "allowing unknown traversal" : "not allowing unknown traversal",
     _tolerance, toString(_motion_model).c_str(), _search_info.lattice_filepath.c_str());
+
+    
 }
 
-void SmacPlannerLattice::activate()
-{
-  ROS_INFO("Activating plugin %s of type SmacPlannerLattice",
-    _name.c_str());
-  _raw_plan_publisher->on_activate();
-  if (_debug_visualizations) {
-    _expansions_publisher->on_activate();
-    _planned_footprints_publisher->on_activate();
-  }
-  auto node = _node.lock();
-  // Add callback for dynamic parameters
-  _dyn_params_handler = node->add_on_set_parameters_callback(
-    std::bind(&SmacPlannerLattice::dynamicParametersCallback, this, std::placeholders::_1));
-}
 
-void SmacPlannerLattice::deactivate()
-{
-  ROS_INFO("Deactivating plugin %s of type SmacPlannerLattice",
-    _name.c_str());
-  _raw_plan_publisher->on_deactivate();
-  if (_debug_visualizations) {
-    _expansions_publisher->on_deactivate();
-    _planned_footprints_publisher->on_deactivate();
-  }
-  _dyn_params_handler.reset();
-}
-
-void SmacPlannerLattice::cleanup()
-{
-  ROS_INFO("Cleaning up plugin %s of type SmacPlannerLattice",
-    _name.c_str());
-  _a_star.reset();
-  _smoother.reset();
-  _raw_plan_publisher.reset();
-}
-
-nav_msgs::Path SmacPlannerLattice::createPlan(
+uint32_t SmacPlannerLattice::makePlan(
   const geometry_msgs::PoseStamped & start,
   const geometry_msgs::PoseStamped & goal,
-  std::function<bool()> cancel_checker)
+  double tolerance,
+  std::vector<geometry_msgs::PoseStamped> & plan,
+  double &cost,
+  std::string &message)
 {
+  _planning_canceled = false;
+
+  // check if the start is already under tolerance within the goal
+  const double tol_m = (tolerance > 0.0) ? tolerance : (double)_tolerance;
+  if (Utils::isSamePose(start.pose, goal.pose, tolerance)) {
+    ROS_INFO_NAMED("smac_planner_lattice", "Start and goal same or goal under tolerance");
+
+    plan.clear();
+    plan.push_back(start);
+    cost = 0.0;
+    message = "Start and goal same or goal under tolerance";
+    return mbf_msgs::GetPathResult::SUCCESS;
+  }
+
+  if (!_search_info.allow_goal_overshoot) {
+    _search_info.setSearchBound(goal.pose);
+    _search_info.setStart(start.pose.position);
+    _a_star->setSearchBounds(goal.pose, start.pose.position, _search_info.allow_goal_overshoot);
+  }
+
+  // If no waypoint, proceed with normal planning
+  PlanResult plan_result;
+  getPath(start, goal, tolerance, plan_result);
+  plan = plan_result.path();
+  message = plan_result.message;
+  cost = plan_result.cost;
+
+  return plan_result.result_code;
+
+}
+
+void SmacPlannerLattice::getPath(
+  const geometry_msgs::PoseStamped & start,
+  const geometry_msgs::PoseStamped & goal,
+  const double& tolerance,
+  PlanResult& plan_result)
+{
+  
+  _planning_canceled = false;
+
   std::lock_guard<std::mutex> lock_reinit(_mutex);
   ros::Time a = ros::Time::now();
-
+  
+  //State Lattice does not have the costmap downsampler 
   std::unique_lock<costmap_2d::Costmap2D::mutex_t> lock(*(_costmap->getMutex()));
+  
+  _collision_checker->setCostmap(_costmap);
 
   // Set collision checker and costmap information
-  _collision_checker.setFootprint(
-    _costmap_ros->getRobotFootprint(),
-    _costmap_ros->getUseRadius(),
-    Utils::findCircumscribedCost(_costmap_ros));
-  _a_star->setCollisionChecker(&_collision_checker);
+    _collision_checker->setFootprint(
+      _costmap_ros->getRobotFootprint(),
+      _costmap_ros->getUseRadius(),
+      Utils::findCircumscribedCost(_costmap_ros.get()));
+  _a_star->setCollisionChecker(_collision_checker.get());
 
   // Set starting point, in A* bin search coordinates
   float mx, my;
   if (!_costmap->worldToMapContinuous(start.pose.position.x, start.pose.position.y, mx, my)) {
-    throw mbf_costmap_core::StartOutsideMapBounds(
-            "Start Coordinates of(" + std::to_string(start.pose.position.x) + ", " +
-            std::to_string(start.pose.position.y) + ") was outside bounds");
+    plan_result.message = "Start Coordinates of(" + std::to_string(start.pose.position.x) + ", " +
+            std::to_string(start.pose.position.y) + ") was outside bounds";
+    plan_result.result_code = mbf_msgs::GetPathResult::OUT_OF_MAP;
+    return;
   }
   _a_star->setStart(
     mx, my,
@@ -280,9 +252,10 @@ nav_msgs::Path SmacPlannerLattice::createPlan(
 
   // Set goal point, in A* bin search coordinates
   if (!_costmap->worldToMapContinuous(goal.pose.position.x, goal.pose.position.y, mx, my)) {
-    throw mbf_costmap_core::GoalOutsideMapBounds(
-            "Goal Coordinates of(" + std::to_string(goal.pose.position.x) + ", " +
-            std::to_string(goal.pose.position.y) + ") was outside bounds");
+    plan_result.message = "Goal Coordinates of(" + std::to_string(goal.pose.position.x) + ", " +
+            std::to_string(goal.pose.position.y) + ") was outside bounds";
+    plan_result.result_code = mbf_msgs::GetPathResult::OUT_OF_MAP;
+    return;
   }
   _a_star->setGoal(
     mx, my,
@@ -310,9 +283,13 @@ nav_msgs::Path SmacPlannerLattice::createPlan(
   }
 
   // Note: All exceptions thrown are handled by the planner server and returned to the action
-  if (!_a_star->createPath(
+  const double tol_m = (tolerance > 0.0) ? tolerance : (double)_tolerance;
+  const float tol_cells = (float)(tol_m / _costmap->getResolution());
+  
+  if (const auto result = _a_star->createPath(
       path, num_iterations,
-      _tolerance / static_cast<float>(_costmap->getResolution()), cancel_checker, expansions.get()))
+      tol_cells, [&](){ return _planning_canceled; }, expansions.get());
+      result != mbf_msgs::GetPathResult::SUCCESS)
   {
     if (_debug_visualizations) {
       geometry_msgs::PoseArray msg;
@@ -325,19 +302,45 @@ nav_msgs::Path SmacPlannerLattice::createPlan(
         msg_pose.orientation = Utils::getWorldOrientation(std::get<2>(e));
         msg.poses.push_back(msg_pose);
       }
-      _expansions_publisher->publish(msg);
+      _expansions_publisher.publish(msg);
     }
 
     // Note: If the start is blocked only one iteration will occur before failure
     if (num_iterations == 1) {
-      throw mbf_costmap_core::StartOccupied("Start occupied");
+      if (*_a_star->getStart() == *_a_star->getGoal())
+      {
+        ROS_ERROR_NAMED(
+            "smac_planner_lattice",
+            "Start and goal are the same according to costmap resolution and angle bin quantization; but goal tolerance is not met");
+        plan_result.message = "Start and goal are the same";
+        plan_result.result_code = mbf_msgs::GetPathResult::INTERNAL_ERROR;
+        return;
+      }
+      plan_result.message = "Start pose is blocked";
+      plan_result.result_code = mbf_msgs::GetPathResult::BLOCKED_START;
+      return;
+    }
+    plan_result.result_code = result;
+
+    if (result == mbf_msgs::GetPathResult::CANCELED) {
+      plan_result.message = "Planner was cancelled";
+    }
+    else if (result == mbf_msgs::GetPathResult::PAT_EXCEEDED) {
+      plan_result.message = "Exceeded maximum planning time";
+    }
+    else if (num_iterations >= _a_star->getMaxIterations()) {
+      plan_result.message = "Exceeded maximum iterations";
+      plan_result.result_code = mbf_msgs::GetPathResult::PAT_EXCEEDED;
+    }
+    else if (result == mbf_msgs::GetPathResult::NO_PATH_FOUND) {
+      plan_result.message = "No valid path found";
     }
 
-    if (num_iterations < _a_star->getMaxIterations()) {
-      throw mbf_costmap_core::NoValidPathCouldBeFound("no valid path found");
-    } else {
-      throw mbf_costmap_core::PlannerTimedOut("exceeded maximum iterations");
+    if (plan_result.message.empty()) {
+      plan_result.message = "Planning failed";
     }
+
+    return;
   }
 
   // Convert to world coordinates
@@ -345,7 +348,7 @@ nav_msgs::Path SmacPlannerLattice::createPlan(
   geometry_msgs::PoseStamped last_pose = pose;
   // reverse the path because in a_star.cpp backtracepath gives reversed path
   for (int i = path.size() - 1; i >= 0; --i) {
-    pose.pose = getWorldCoords(path[i].x, path[i].y, _costmap);
+    pose.pose = Utils::getWorldCoords(path[i].x, path[i].y, _costmap);
     pose.pose.orientation = Utils::getWorldOrientation(path[i].theta);
     if (fabs(pose.pose.position.x - last_pose.pose.position.x) < 1e-4 &&
       fabs(pose.pose.position.y - last_pose.pose.position.y) < 1e-4 &&
@@ -361,8 +364,8 @@ nav_msgs::Path SmacPlannerLattice::createPlan(
   }
 
   // Publish raw path for debug
-  if (_raw_plan_publisher->get_subscription_count() > 0) {
-    _raw_plan_publisher->publish(plan);
+  if (_raw_plan_publisher.getNumSubscribers() > 0) {
+    _raw_plan_publisher.publish(plan);
   }
 
   if (_debug_visualizations) {
@@ -377,200 +380,46 @@ nav_msgs::Path SmacPlannerLattice::createPlan(
       msg_pose.orientation = Utils::getWorldOrientation(std::get<2>(e));
       msg.poses.push_back(msg_pose);
     }
-    _expansions_publisher->publish(msg);
+    _expansions_publisher.publish(msg);
 
     // plot footprint path planned for debug
-    if (_planned_footprints_publisher->get_subscription_count() > 0) {
-      auto marker_array = std::make_unique<visualization_msgs::MarkerArray>();
-      for (size_t i = 0; i < plan.poses.size(); i++) {
-        const std::vector<geometry_msgs::Point> edge =
-          transformFootprintToEdges(plan.poses[i].pose, _costmap_ros->getRobotFootprint());
-        marker_array->markers.push_back(createMarker(edge, i, _global_frame, ros::Time::now()));
-      }
+    // if (_planned_footprints_publisher->get_subscription_count() > 0) {
+    //   auto marker_array = std::make_unique<visualization_msgs::MarkerArray>();
+    //   for (size_t i = 0; i < plan.poses.size(); i++) {
+    //     const std::vector<geometry_msgs::Point> edge =
+    //       transformFootprintToEdges(plan.poses[i].pose, _costmap_ros->getRobotFootprint());
+    //     marker_array->markers.push_back(createMarker(edge, i, _global_frame, ros::Time::now()));
+    //   }
 
-      if (marker_array->markers.empty()) {
-        visualization_msgs::Marker clear_all_marker;
-        clear_all_marker.action = visualization_msgs::Marker::DELETEALL;
-        marker_array->markers.push_back(clear_all_marker);
-      }
-      _planned_footprints_publisher->publish(std::move(marker_array));
-    }
+    //   if (marker_array->markers.empty()) {
+    //     visualization_msgs::Marker clear_all_marker;
+    //     clear_all_marker.action = visualization_msgs::Marker::DELETEALL;
+    //     marker_array->markers.push_back(clear_all_marker);
+    //   }
+    //   _planned_footprints_publisher->publish(std::move(marker_array));
+    // }
   }
 
   // Find how much time we have left to do smoothing
   ros::Time b = ros::Time::now();
-  duration<double> time_span = duration_cast<duration<double>>(b - a);
-  double time_remaining = _max_planning_time - static_cast<double>(time_span.count());
-
-#ifdef BENCHMARK_TESTING
-  std::cout << "It took " << time_span.count() * 1000 <<
-    " milliseconds with " << num_iterations << " iterations." << std::endl;
-#endif
+  double time_remaining = _max_planning_time - (b - a).toSec();
 
   // Smooth plan
-  if (_smoother && num_iterations > 1) {
-    _smoother->smooth(plan, _costmap, time_remaining);
+  if (_smooth_path && plan.poses.size() >= 2 && num_iterations > 1) {
+    plan.poses.front() = start;
+    plan.poses.back()  = goal;
+    _smoother.smooth(plan, _costmap, time_remaining);
   }
-
-#ifdef BENCHMARK_TESTING
-  ros::Time c = ros::Time::now();
-  duration<double> time_span2 = duration_cast<duration<double>>(c - b);
-  std::cout << "It took " << time_span2.count() * 1000 <<
-    " milliseconds to smooth path." << std::endl;
-#endif
-
-  return plan;
+  
+  plan_result.result_code = mbf_msgs::GetPathResult::SUCCESS;
+  plan_result.message = "Success";
+  plan_result.setPath(plan.poses);
 }
 
-rcl_interfaces::SetParametersResult
-SmacPlannerLattice::dynamicParametersCallback(std::vector<ros::Parameter> parameters)
-{
-  rcl_interfaces::SetParametersResult result;
-  std::lock_guard<std::mutex> lock_reinit(_mutex);
-
-  bool reinit_a_star = false;
-  bool reinit_smoother = false;
-
-  for (auto parameter : parameters) {
-    const auto & type = parameter.get_type();
-    const auto & name = parameter.get_name();
-
-    if (type == ParameterType::PARAMETER_DOUBLE) {
-      if (name == _name + ".max_planning_time") {
-        reinit_a_star = true;
-        _max_planning_time = parameter.as_double();
-      } else if (name == _name + ".tolerance") {
-        _tolerance = static_cast<float>(parameter.as_double());
-      } else if (name == _name + ".lookup_table_size") {
-        reinit_a_star = true;
-        _lookup_table_size = parameter.as_double();
-      } else if (name == _name + ".reverse_penalty") {
-        reinit_a_star = true;
-        _search_info.reverse_penalty = static_cast<float>(parameter.as_double());
-      } else if (name == _name + ".change_penalty") {
-        reinit_a_star = true;
-        _search_info.change_penalty = static_cast<float>(parameter.as_double());
-      } else if (name == _name + ".non_straight_penalty") {
-        reinit_a_star = true;
-        _search_info.non_straight_penalty = static_cast<float>(parameter.as_double());
-      } else if (name == _name + ".cost_penalty") {
-        reinit_a_star = true;
-        _search_info.cost_penalty = static_cast<float>(parameter.as_double());
-      } else if (name == _name + ".rotation_penalty") {
-        reinit_a_star = true;
-        _search_info.rotation_penalty = static_cast<float>(parameter.as_double());
-      } else if (name == _name + ".analytic_expansion_ratio") {
-        reinit_a_star = true;
-        _search_info.analytic_expansion_ratio = static_cast<float>(parameter.as_double());
-      } else if (name == _name + ".analytic_expansion_max_length") {
-        reinit_a_star = true;
-        _search_info.analytic_expansion_max_length =
-          static_cast<float>(parameter.as_double()) / _costmap->getResolution();
-      } else if (name == _name + ".analytic_expansion_max_cost") {
-        reinit_a_star = true;
-        _search_info.analytic_expansion_max_cost = static_cast<float>(parameter.as_double());
-      }
-    } else if (type == ParameterType::PARAMETER_BOOL) {
-      if (name == _name + ".allow_unknown") {
-        reinit_a_star = true;
-        _allow_unknown = parameter.as_bool();
-      } else if (name == _name + ".cache_obstacle_heuristic") {
-        reinit_a_star = true;
-        _search_info.cache_obstacle_heuristic = parameter.as_bool();
-      } else if (name == _name + ".allow_reverse_expansion") {
-        reinit_a_star = true;
-        _search_info.allow_reverse_expansion = parameter.as_bool();
-      } else if (name == _name + ".smooth_path") {
-        if (parameter.as_bool()) {
-          reinit_smoother = true;
-        } else {
-          _smoother.reset();
-        }
-      } else if (name == _name + ".analytic_expansion_max_cost_override") {
-        _search_info.analytic_expansion_max_cost_override = parameter.as_bool();
-        reinit_a_star = true;
-      }
-    } else if (type == ParameterType::PARAMETER_INTEGER) {
-      if (name == _name + ".max_iterations") {
-        reinit_a_star = true;
-        _max_iterations = parameter.as_int();
-        if (_max_iterations <= 0) {
-          ROS_INFO("maximum iteration selected as <= 0, "
-            "disabling maximum iterations.");
-          _max_iterations = std::numeric_limits<int>::max();
-        }
-      } else if (name == _name + ".max_on_approach_iterations") {
-        reinit_a_star = true;
-        _max_on_approach_iterations = parameter.as_int();
-        if (_max_on_approach_iterations <= 0) {
-          ROS_INFO("On approach iteration selected as <= 0, "
-            "disabling tolerance and on approach iterations.");
-          _max_on_approach_iterations = std::numeric_limits<int>::max();
-        }
-      } else if (name == _name + ".terminal_checking_interval") {
-        reinit_a_star = true;
-        _terminal_checking_interval = parameter.as_int();
-      }
-    } else if (type == ParameterType::PARAMETER_STRING) {
-      if (name == _name + ".lattice_filepath") {
-        reinit_a_star = true;
-        if (_smoother) {
-          reinit_smoother = true;
-        }
-        _search_info.lattice_filepath = parameter.as_string();
-        _metadata = LatticeMotionTable::getLatticeMetadata(_search_info.lattice_filepath);
-        _search_info.minimum_turning_radius =
-          _metadata.min_turning_radius / (_costmap->getResolution());
-      }
-    }
-  }
-
-  // Re-init if needed with mutex lock (to avoid re-init while creating a plan)
-  if (reinit_a_star || reinit_smoother) {
-    // convert to grid coordinates
-    _search_info.minimum_turning_radius =
-      _metadata.min_turning_radius / (_costmap->getResolution());
-    float lookup_table_dim =
-      static_cast<float>(_lookup_table_size) /
-      static_cast<float>(_costmap->getResolution());
-
-    // Make sure its a whole number
-    lookup_table_dim = static_cast<float>(static_cast<int>(lookup_table_dim));
-
-    // Make sure its an odd number
-    if (static_cast<int>(lookup_table_dim) % 2 == 0) {
-      ROS_INFO(
-        "Even sized heuristic lookup table size set %f, increasing size by 1 to make odd",
-        lookup_table_dim);
-      lookup_table_dim += 1.0;
-    }
-
-    // Re-Initialize smoother
-    if (reinit_smoother) {
-      auto node = _node.lock();
-      SmootherParams params;
-      params.get(node, _name);
-      _smoother = std::make_unique<Smoother>(params);
-      _smoother->initialize(_metadata.min_turning_radius);
-    }
-
-    // Re-Initialize A* template
-    if (reinit_a_star) {
-      _a_star = std::make_unique<AStarAlgorithm<NodeLattice>>(_motion_model, _search_info);
-      _a_star->initialize(
-        _allow_unknown,
-        _max_iterations,
-        _max_on_approach_iterations,
-        _terminal_checking_interval,
-        _max_planning_time,
-        lookup_table_dim,
-        _metadata.number_of_headings);
-    }
-  }
-
-  result.successful = true;
-  return result;
-}
+bool SmacPlannerLattice::cancel() {
+  _planning_canceled = true;
+  return true;
+};
 
 }  // namespace smac_planner
 

@@ -19,9 +19,12 @@
 #include <vector>
 #include <string>
 
+#include "ros/console.h"
 #include "smac_planner/a_star.hpp"
 #include "smac_planner/smoother.hpp"
+#include "smac_planner/costmap_downsampler.hpp"
 #include "smac_planner/utils.hpp"
+#include "mbf_msgs/GetPathResult.h"
 #include "nav_msgs/OccupancyGrid.h"
 #include "mbf_costmap_core/costmap_planner.h"
 #include "nav_msgs/Path.h"
@@ -58,31 +61,59 @@ public:
     std::string name,
     costmap_2d::Costmap2DROS* costmap_ros) override;
 
-  /**
-   * @brief Creating a plan from start and goal poses
+     /**
+   * @brief Creating a path from start to goal pose based on params.
    * @param start Start pose
    * @param goal Goal pose
-   * @param cancel_checker Function to check if the action has been canceled
-   * @return nav_msgs::Path of the generated path
+   * @param tolerance If the goal is obstructed, how many meters the planner can relax the constraint
+   *        in x and y before failing
+   * @param plan The plan... filled by the planner
+   * @param cost The cost for the the plan
+   * @param message Optional more detailed outcome as a string
+   * @return Result code as described on GetPath action result
    */
-  nav_msgs::Path createPlan(
+   uint32_t makePlan(
     const geometry_msgs::PoseStamped & start,
     const geometry_msgs::PoseStamped & goal,
-    std::function<bool()> cancel_checker) override;
+    double tolerance,
+    std::vector<geometry_msgs::PoseStamped> & plan,
+    double & cost,
+    std::string & message)  override;
+
+
+  /**
+   * @brief get path between start and goal pose
+   * @param start Start pose
+   * @param goal Goal pose
+   * @param tolerance If the goal is obstructed, how many meters the planner can relax the constraint
+   *        in x and y before failing
+   * @param plan_result struct of type PlanResult
+   * @return Result code as described on GetPath action result
+   */
+  void getPath(
+    const geometry_msgs::PoseStamped & start,
+    const geometry_msgs::PoseStamped & goal,
+    const double& tolerance,
+    PlanResult& plan_result);
+
+  /**
+   * @brief Requests the planner to cancel, e.g. if it takes too much time.
+   * @return Always True, as this plugin implements cancelling.
+   */
+  bool cancel() override;
 
 protected:
   /**
    * @brief Callback executed when a paramter change is detected
    * @param parameters list of changed parameters
    */
-  rcl_interfaces::SetParametersResult
-  dynamicParametersCallback(std::vector<ros::Parameter> parameters);
 
   std::unique_ptr<AStarAlgorithm<NodeLattice>> _a_star;
-  GridCollisionChecker _collision_checker;
-  std::unique_ptr<Smoother> _smoother;
+  std::unique_ptr<GridCollisionChecker> _collision_checker;
+  Smoother _smoother;
   costmap_2d::Costmap2D * _costmap;
   std::shared_ptr<costmap_2d::Costmap2DROS> _costmap_ros;
+  std::unique_ptr<CostmapDownsampler> _costmap_downsampler;
   MotionModel _motion_model;
   LatticeMetadata _metadata;
   std::string _global_frame, _name;
@@ -92,19 +123,21 @@ protected:
   int _max_on_approach_iterations;
   int _terminal_checking_interval;
   float _tolerance;
-  rclcpp_lifecycle::LifecyclePublisher<nav_msgs::Path>::SharedPtr _raw_plan_publisher;
+
   double _max_planning_time;
   double _lookup_table_size;
   bool _debug_visualizations;
-  rclcpp_lifecycle::LifecyclePublisher<visualization_msgs::MarkerArray>::SharedPtr
-    _planned_footprints_publisher;
-  rclcpp_lifecycle::LifecyclePublisher<geometry_msgs::PoseArray>::SharedPtr
-    _expansions_publisher;
-  std::mutex _mutex;
-  rclcpp_lifecycle::LifecycleNode::WeakPtr _node;
 
-  // Dynamic parameters handler
-  ros::node_interfaces::OnSetParametersCallbackHandle::SharedPtr _dyn_params_handler;
+  std::mutex _mutex;
+  ros::Publisher _raw_plan_publisher;
+  ros::Publisher _expansions_publisher;
+  ros::Publisher _planned_footprints_publisher;
+  
+  double _angle_bin_size;
+  int _collision_angle_bins;
+
+  bool _planning_canceled;
+  bool _smooth_path;
 };
 
 }  // namespace smac_planner
