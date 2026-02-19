@@ -29,7 +29,7 @@ generate_dynamic_reconfigure_options(
 
 catkin_package(
         INCLUDE_DIRS include
-        LIBRARIES ${PROJECT_NAME} # TODO ${PROJECT_NAME}_2d ${PROJECT_NAME}_lattice
+        LIBRARIES ${PROJECT_NAME} ${PROJECT_NAME}_lattice # TODO ${PROJECT_NAME}_2d 
         CATKIN_DEPENDS roscpp dynamic_reconfigure visualization_msgs mbf_costmap_core nav_msgs nav_msgs geometry_msgs tf2_ros costmap_2d base_local_planner pluginlib angles
 )
 
@@ -87,46 +87,47 @@ add_dependencies(${library_name}
 #add_dependencies(${library_name}_2d
 #        ${PROJECT_NAME}_gencfg
 #)
-#
-## TODO Lattice plugin
-#add_library(${library_name}_lattice SHARED
-#        src/smac_planner_lattice.cpp
-#        src/a_star.cpp
-#        src/smoother.cpp
-#        src/collision_checker.cpp
-#        src/analytic_expansion.cpp
-#        src/node_hybrid.cpp
-#        src/node_lattice.cpp
-#        src/costmap_downsampler.cpp
-#        src/node_2d.cpp
-#        src/node_basic.cpp
-#)
-#
-#target_link_libraries(${library_name}_lattice
-#        ${catkin_LIBRARIES}
-#        ${OMPL_LIBRARIES}
-#)
-#
-#add_dependencies(${library_name}_lattice
-#        ${PROJECT_NAME}_gencfg
-#)
 
-install(TARGETS ${library_name} # ${library_name}_2d ${library_name}_lattice
+## TODO Lattice plugin
+add_library(${library_name}_lattice SHARED
+        src/smac_planner_lattice.cpp
+        src/a_star.cpp
+        src/smoother.cpp
+        src/collision_checker.cpp
+        src/analytic_expansion.cpp
+        src/node_hybrid.cpp
+        src/node_lattice.cpp
+        src/costmap_downsampler.cpp
+        src/node_2d.cpp
+        src/node_basic.cpp
+        src/types.cpp
+)
+
+target_link_libraries(${library_name}_lattice
+        ${catkin_LIBRARIES}
+        ${OMPL_LIBRARIES}
+)
+
+add_dependencies(${library_name}_lattice
+        ${PROJECT_NAME}_gencfg
+)
+
+install(TARGETS ${library_name} ${library_name}_lattice# ${library_name}_2d 
         LIBRARY DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
 )
 
 install(DIRECTORY include/
         DESTINATION ${CATKIN_PACKAGE_INCLUDE_DESTINATION}
 )
-install(FILES smac_plugin_hybrid.xml # smac_plugin_2d.xml smac_plugin_lattice.xml
+install(FILES smac_plugin_hybrid.xml smac_plugin_lattice.xml# smac_plugin_2d.xml 
         DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}
 )
 
 
 # TODO
-#install(DIRECTORY lattice_primitives/sample_primitives
-#        DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}
-#)
+install(DIRECTORY lattice_primitives/sample_primitives
+        DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}
+)
 
 # TODO
 #if(CATKIN_ENABLE_TESTING)
