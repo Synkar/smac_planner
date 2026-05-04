@@ -267,10 +267,14 @@ class LatticeGenerator:
             filter(lambda x: 0 <= x and x <= np.pi / 2, self.headings)
         )
 
-        # Use the minimum trajectory length to find the starting wave front
+        # Use the minimum trajectory length to find the starting wave front.
+        # Clamp to at least 1 so we never sample the origin itself as a wave
+        # front endpoint, which would yield a zero-length, degenerate trajectory
+        # (this can happen with fine heading discretizations, e.g. 64 headings).
         min_trajectory_length = self._compute_min_trajectory_length()
-        wave_front_start_pos = int(
-            np.round(min_trajectory_length / self.grid_resolution)
+        wave_front_start_pos = max(
+            1,
+            int(np.round(min_trajectory_length / self.grid_resolution)),
         )
 
         for start_heading in initial_headings:
